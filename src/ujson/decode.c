@@ -57,6 +57,7 @@ struct DecoderState
   char *end;
   uint32_t *escStart;
   uint32_t *escEnd;
+  uint32_t *escStack;
   bool escHeap;
   int lastType;
   uint32_t objDepth;
@@ -66,8 +67,9 @@ struct DecoderState
 };
 
 static PyObject *FASTCALL_MSVC decode_any( struct DecoderState *ds) FASTCALL_ATTR;
+static PyObject *FASTCALL_MSVC decode_string( struct DecoderState *ds) FASTCALL_ATTR;
 
-static PyObject *Object_newString(uint32_t *start, uint32_t *end);
+
 static void Object_objectAddKey(PyObject *obj, PyObject *name, PyObject *value);
 static void Object_arrayAddItem(PyObject *obj, PyObject *value);
 static PyObject *Object_newIntegerFromString(char *value, size_t length);
@@ -363,223 +365,6 @@ static const uint8_t g_decoderLookup[256] =
   /* 0xf0 */ 4, 4, 4, 4, 4, DS_EXCEEDSMAX, DS_EXCEEDSMAX, DS_EXCEEDSMAX, DS_UTFLENERROR, DS_UTFLENERROR, DS_UTFLENERROR, DS_UTFLENERROR, DS_UTFLENERROR, DS_UTFLENERROR, DS_UTFLENERROR, DS_UTFLENERROR,
 };
 
-static FASTCALL_ATTR PyObject *FASTCALL_MSVC decode_string ( struct DecoderState *ds)
-{
-  int index;
-  uint32_t *escOffset;
-  size_t escLen = (ds->escEnd - ds->escStart);
-  uint8_t *inputOffset;
-  uint16_t ch = 0;
-  uint8_t *lastHighSurrogate = NULL;
-  uint8_t oct;
-  uint32_t ucs;
-  ds->lastType = JT_INVALID;
-  ds->start ++;
-
-  if ( (size_t) (ds->end - ds->start) > escLen)
-  {
-    size_t newSize = (ds->end - ds->start);
-
-    uint32_t *oldStart = ds->escStart;
-    if (newSize > (SIZE_MAX / sizeof(uint32_t)))
-    {
-      return SetError(ds, -1, "Could not reserve memory block");
-    }
-    ds->escStart = (uint32_t *) PyObject_Malloc(newSize * sizeof(uint32_t));
-    if (!ds->escStart)
-    {
-      return SetError(ds, -1, "Could not reserve memory block");
-    }
-    ds->escHeap = true;
-    memcpy(ds->escStart, oldStart, escLen * sizeof(uint32_t));
-
-    ds->escEnd = ds->escStart + newSize;
-  }
-
-  escOffset = ds->escStart;
-  inputOffset = (uint8_t *) ds->start;
-
-  for (;;)
-  {
-    switch (g_decoderLookup[(uint8_t)(*inputOffset)])
-    {
-      case DS_ISNULL:
-      {
-        return SetError(ds, -1, "Unmatched '\"' when decoding 'string'");
-      }
-      case DS_ISQUOTE:
-      {
-        ds->lastType = JT_UTF8;
-        inputOffset ++;
-        ds->start += ( (char *) inputOffset - (ds->start));
-        return Object_newString(ds->escStart, escOffset);
-      }
-      case DS_UTFLENERROR:
-      {
-        return SetError (ds, -1, "Invalid UTF-8 sequence length when decoding 'string'");
-      }
-      case DS_CONT:
-      {
-        return SetError (ds, -1, "Found UTF-8 continuation byte without corresponding start byte when decoding 'string'");
-      }
-      case DS_EXCEEDSMAX:
-      {
-        return SetError(ds, -1, "Code point > U+10FFFF encountered whilst decoding 'string'");
-      }
-      case DS_ISESCAPE:
-      {
-        inputOffset ++;
-        switch (*inputOffset)
-        {
-          case '\\': *(escOffset++) = '\\'; inputOffset++; continue;
-          case '\"': *(escOffset++) = '\"'; inputOffset++; continue;
-          case '/':  *(escOffset++) = '/';  inputOffset++; continue;
-          case 'b':  *(escOffset++) = '\b'; inputOffset++; continue;
-          case 'f':  *(escOffset++) = '\f'; inputOffset++; continue;
-          case 'n':  *(escOffset++) = '\n'; inputOffset++; continue;
-          case 'r':  *(escOffset++) = '\r'; inputOffset++; continue;
-          case 't':  *(escOffset++) = '\t'; inputOffset++; continue;
-
-          case 'u':
-          {
-            int index;
-            inputOffset ++;
-
-            for (index = 0; index < 4; index ++)
-            {
-              switch (*inputOffset)
-              {
-                case '\0': return SetError (ds, -1, "Unterminated unicode escape sequence when decoding 'string'");
-                default: return SetError (ds, -1, "Unexpected character in unicode escape sequence when decoding 'string'");
-
-                case '0':
-                case '1':
-                case '2':
-                case '3':
-                case '4':
-                case '5':
-                case '6':
-                case '7':
-                case '8':
-                case '9':
-                  ch = (ch << 4) + (uint16_t) (*inputOffset - '0');
-                  break;
-
-                case 'a':
-                case 'b':
-                case 'c':
-                case 'd':
-                case 'e':
-                case 'f':
-                  ch = (ch << 4) + 10 + (uint16_t) (*inputOffset - 'a');
-                  break;
-
-                case 'A':
-                case 'B':
-                case 'C':
-                case 'D':
-                case 'E':
-                case 'F':
-                  ch = (ch << 4) + 10 + (uint16_t) (*inputOffset - 'A');
-                  break;
-              }
-
-              inputOffset ++;
-            }
-
-            if ((ch & 0xfc00) == 0xdc00 && lastHighSurrogate == inputOffset - 6 * sizeof(*inputOffset))
-            {
-              // Low surrogate immediately following a high surrogate
-              // Overwrite existing high surrogate with combined character
-              *(escOffset-1) = (((*(escOffset-1) - 0xd800) <<10) | (ch - 0xdc00)) + 0x10000;
-            }
-            else
-            {
-              *(escOffset++) = (uint32_t) ch;
-            }
-            if ((ch & 0xfc00) == 0xd800)
-            {
-              lastHighSurrogate = inputOffset;
-            }
-            break;
-          }
-
-          case '\0': return SetError(ds, -1, "Unterminated escape sequence when decoding 'string'");
-          default: return SetError(ds, -1, "Unrecognized escape sequence when decoding 'string'");
-        }
-        break;
-      }
-
-      case 1:
-      {
-        *(escOffset++) = (uint32_t) (*inputOffset++);
-        break;
-      }
-
-      case 2:
-      {
-        ucs = (*inputOffset++) & 0x1f;
-        ucs <<= 6;
-        if (((*inputOffset) & 0xc0) != 0x80)
-        {
-          return SetError(ds, -1, "Invalid UTF-8 continuation byte when decoding 'string'");
-        }
-        ucs |= (*inputOffset++) & 0x3f;
-        if (ucs < 0x80) return SetError (ds, -1, "Overlong 2-byte UTF-8 sequence detected when decoding 'string'");
-        *(escOffset++) = (uint32_t) ucs;
-        break;
-      }
-
-      case 3:
-      {
-        uint32_t ucs = 0;
-        ucs |= (*inputOffset++) & 0x0f;
-
-        for (index = 0; index < 2; index ++)
-        {
-          ucs <<= 6;
-          oct = (*inputOffset++);
-
-          if ((oct & 0xc0) != 0x80)
-          {
-            return SetError(ds, -1, "Invalid UTF-8 continuation byte when decoding 'string'");
-          }
-
-          ucs |= oct & 0x3f;
-        }
-
-        if (ucs < 0x800) return SetError (ds, -1, "Overlong 3-byte UTF-8 sequence detected when encoding string");
-        *(escOffset++) = (uint32_t) ucs;
-        break;
-      }
-
-      case 4:
-      {
-        uint32_t ucs = 0;
-        ucs |= (*inputOffset++) & 0x07;
-
-        for (index = 0; index < 3; index ++)
-        {
-          ucs <<= 6;
-          oct = (*inputOffset++);
-
-          if ((oct & 0xc0) != 0x80)
-          {
-            return SetError(ds, -1, "Invalid UTF-8 continuation byte when decoding 'string'");
-          }
-
-          ucs |= oct & 0x3f;
-        }
-
-        if (ucs < 0x10000) return SetError (ds, -1, "Overlong 4-byte UTF-8 sequence detected when decoding 'string'");
-        if (ucs > 0x10FFFF) return SetError(ds, -1, "Code point > U+10FFFF encountered whilst decoding 'string'");
-
-        *(escOffset++) = (uint32_t) ucs;
-        break;
-      }
-    }
-  }
-}
 
 static FASTCALL_ATTR PyObject *FASTCALL_MSVC decode_array(struct DecoderState *ds)
 {
@@ -782,6 +567,470 @@ static FASTCALL_ATTR PyObject *FASTCALL_MSVC decode_any(struct DecoderState *ds)
   }
 }
 
+/*
+Maximum size of the temporary buffer used when decoding strings, in
+bytes. The buffer historically grew to four times the size of the
+*remaining input*, making the decoder's peak temporary memory usage
+proportional to the input size. It is now bounded by this constant;
+string tokens that decode to more characters than fit into the buffer
+are handled by a separate two-pass code path that writes directly into
+an exactly-sized output string.
+*/
+#ifndef JSON_MAX_HEAP_BUFFER_SIZE
+#define JSON_MAX_HEAP_BUFFER_SIZE (4 * 1024 * 1024)
+#endif
+
+/*
+Sink for decoded string characters.
+
+decode_string_run() below is instantiated in three modes:
+
+  - DS_MODE_COUNT: only validates the token, counting the number of
+    decoded characters and tracking the highest code point.
+
+  - DS_MODE_BUFFER: writes decoded characters as uint32_t into data,
+    which holds up to cap characters. Returns 1 if the token decodes to
+    more characters than that.
+
+  - DS_MODE_WRITE: writes decoded characters directly into the buffer
+    of a PyUnicode object of the given kind.
+
+All decoding errors are detected (and reported) by every mode with the
+same messages and at the same input positions as the historical
+single-pass implementation.
+
+maxchar only tracks characters emitted by unicode escapes and multi-byte
+UTF-8 sequences; every other character is below 0x80, so maxchar is
+always sufficient to pick the PyUnicode kind of the decoded string. It
+is only computed in DS_MODE_COUNT.
+*/
+typedef struct StringDecodeSink
+{
+  Py_ssize_t len;    // Number of characters emitted
+  Py_ssize_t cap;    // Capacity of data in characters (buffer mode only)
+  uint32_t maxchar;  // Highest code point emitted (count mode only)
+  int kind;          // PyUnicode kind of data (write mode only)
+  void *data;        // Destination buffer (buffer and write modes)
+} StringDecodeSink;
+
+enum
+{
+  DS_MODE_COUNT = 0,
+  DS_MODE_BUFFER = 1,
+  DS_MODE_WRITE = 2,
+};
+
+#define DS_ERROR(message) \
+  do { \
+    SetError(ds, -1, message); \
+    return -1; \
+  } while (0)
+
+#define DS_EMIT(ch) \
+  do { \
+    uint32_t emit_ch = (uint32_t) (ch); \
+    if (mode == DS_MODE_WRITE) \
+    { \
+      PyUnicode_WRITE(sink->kind, sink->data, sink->len, emit_ch); \
+    } \
+    else if (mode == DS_MODE_BUFFER) \
+    { \
+      if (sink->len >= sink->cap) \
+      { \
+        return 1; \
+      } \
+      ((uint32_t *) sink->data)[sink->len] = emit_ch; \
+    } \
+    sink->len++; \
+  } while (0)
+
+#define DS_MAXCHAR(ch) \
+  do { \
+    if (mode == DS_MODE_COUNT && (uint32_t) (ch) > sink->maxchar) \
+    { \
+      sink->maxchar = (uint32_t) (ch); \
+    } \
+  } while (0)
+
+#if defined(__GNUC__)
+#define DS_INLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+#define DS_INLINE __forceinline
+#else
+#define DS_INLINE inline
+#endif
+
+// Returns 0 on success, -1 on a decoding error, 1 if the token did not
+// fit into the sink's buffer (buffer mode only). Inlined with a constant
+// mode so that each call site gets a specialized copy of the decoder.
+static DS_INLINE FASTCALL_ATTR int FASTCALL_MSVC decode_string_run(struct DecoderState *ds, char *start, StringDecodeSink *sink, const int mode)
+{
+  int index;
+  uint8_t *inputOffset = (uint8_t *) start;
+  uint16_t ch = 0;
+  uint8_t *lastHighSurrogate = NULL;
+  uint32_t highSurrogateValue = 0;
+  uint8_t oct;
+  uint32_t ucs;
+
+  for (;;)
+  {
+    switch (g_decoderLookup[(uint8_t)(*inputOffset)])
+    {
+      case DS_ISNULL:
+      {
+        DS_ERROR("Unmatched '\"' when decoding 'string'");
+      }
+      case DS_ISQUOTE:
+      {
+        ds->lastType = JT_UTF8;
+        inputOffset ++;
+        ds->start = (char *) inputOffset;
+        return 0;
+      }
+      case DS_UTFLENERROR:
+      {
+        DS_ERROR("Invalid UTF-8 sequence length when decoding 'string'");
+      }
+      case DS_CONT:
+      {
+        DS_ERROR("Found UTF-8 continuation byte without corresponding start byte when decoding 'string'");
+      }
+      case DS_EXCEEDSMAX:
+      {
+        DS_ERROR("Code point > U+10FFFF encountered whilst decoding 'string'");
+      }
+      case DS_ISESCAPE:
+      {
+        inputOffset ++;
+        switch (*inputOffset)
+        {
+          case '\\': DS_EMIT('\\'); inputOffset++; continue;
+          case '\"': DS_EMIT('\"'); inputOffset++; continue;
+          case '/':  DS_EMIT('/');  inputOffset++; continue;
+          case 'b':  DS_EMIT('\b'); inputOffset++; continue;
+          case 'f':  DS_EMIT('\f'); inputOffset++; continue;
+          case 'n':  DS_EMIT('\n'); inputOffset++; continue;
+          case 'r':  DS_EMIT('\r'); inputOffset++; continue;
+          case 't':  DS_EMIT('\t'); inputOffset++; continue;
+
+          case 'u':
+          {
+            inputOffset ++;
+
+            for (index = 0; index < 4; index ++)
+            {
+              switch (*inputOffset)
+              {
+                case '\0': DS_ERROR("Unterminated unicode escape sequence when decoding 'string'");
+                default: DS_ERROR("Unexpected character in unicode escape sequence when decoding 'string'");
+
+                case '0':
+                case '1':
+                case '2':
+                case '3':
+                case '4':
+                case '5':
+                case '6':
+                case '7':
+                case '8':
+                case '9':
+                  ch = (ch << 4) + (uint16_t) (*inputOffset - '0');
+                  break;
+
+                case 'a':
+                case 'b':
+                case 'c':
+                case 'd':
+                case 'e':
+                case 'f':
+                  ch = (ch << 4) + 10 + (uint16_t) (*inputOffset - 'a');
+                  break;
+
+                case 'A':
+                case 'B':
+                case 'C':
+                case 'D':
+                case 'E':
+                case 'F':
+                  ch = (ch << 4) + 10 + (uint16_t) (*inputOffset - 'A');
+                  break;
+              }
+
+              inputOffset ++;
+            }
+
+            if ((ch & 0xfc00) == 0xdc00 && lastHighSurrogate == inputOffset - 6 * sizeof(*inputOffset))
+            {
+              // Low surrogate immediately following a high surrogate
+              // Overwrite existing high surrogate with combined character
+              uint32_t combined = (((highSurrogateValue - 0xd800) << 10) | (ch - 0xdc00)) + 0x10000;
+              if (mode == DS_MODE_WRITE)
+              {
+                PyUnicode_WRITE(sink->kind, sink->data, sink->len - 1, combined);
+              }
+              else if (mode == DS_MODE_BUFFER)
+              {
+                ((uint32_t *) sink->data)[sink->len - 1] = combined;
+              }
+              DS_MAXCHAR(combined);
+            }
+            else
+            {
+              DS_EMIT(ch);
+              DS_MAXCHAR(ch);
+            }
+            if ((ch & 0xfc00) == 0xd800)
+            {
+              lastHighSurrogate = inputOffset;
+              highSurrogateValue = ch;
+            }
+            break;
+          }
+
+          case '\0': DS_ERROR("Unterminated escape sequence when decoding 'string'");
+          default: DS_ERROR("Unrecognized escape sequence when decoding 'string'");
+        }
+        break;
+      }
+
+      case 1:
+      {
+        DS_EMIT(*inputOffset);
+        inputOffset++;
+        break;
+      }
+
+      case 2:
+      {
+        ucs = (*inputOffset++) & 0x1f;
+        ucs <<= 6;
+        if (((*inputOffset) & 0xc0) != 0x80)
+        {
+          DS_ERROR("Invalid UTF-8 continuation byte when decoding 'string'");
+        }
+        ucs |= (*inputOffset++) & 0x3f;
+        if (ucs < 0x80) DS_ERROR("Overlong 2-byte UTF-8 sequence detected when decoding 'string'");
+        DS_EMIT(ucs);
+        DS_MAXCHAR(ucs);
+        break;
+      }
+
+      case 3:
+      {
+        ucs = 0;
+        ucs |= (*inputOffset++) & 0x0f;
+
+        for (index = 0; index < 2; index ++)
+        {
+          ucs <<= 6;
+          oct = (*inputOffset++);
+
+          if ((oct & 0xc0) != 0x80)
+          {
+            DS_ERROR("Invalid UTF-8 continuation byte when decoding 'string'");
+          }
+
+          ucs |= oct & 0x3f;
+        }
+
+        if (ucs < 0x800) DS_ERROR("Overlong 3-byte UTF-8 sequence detected when encoding string");
+        DS_EMIT(ucs);
+        DS_MAXCHAR(ucs);
+        break;
+      }
+
+      case 4:
+      {
+        ucs = 0;
+        ucs |= (*inputOffset++) & 0x07;
+
+        for (index = 0; index < 3; index ++)
+        {
+          ucs <<= 6;
+          oct = (*inputOffset++);
+
+          if ((oct & 0xc0) != 0x80)
+          {
+            DS_ERROR("Invalid UTF-8 continuation byte when decoding 'string'");
+          }
+
+          ucs |= oct & 0x3f;
+        }
+
+        if (ucs < 0x10000) DS_ERROR("Overlong 4-byte UTF-8 sequence detected when decoding 'string'");
+        if (ucs > 0x10FFFF) DS_ERROR("Code point > U+10FFFF encountered whilst decoding 'string'");
+
+        DS_EMIT(ucs);
+        DS_MAXCHAR(ucs);
+        break;
+      }
+    }
+  }
+}
+
+/*
+Decode a string token that does not fit into the temporary buffer:
+first validate it and count the decoded characters, then decode it
+again, writing directly into an exactly-sized output string. This keeps
+the decoder's temporary memory usage bounded independently of the input
+size.
+*/
+static PyObject *decode_string_large(struct DecoderState *ds, char *tokenStart)
+{
+  StringDecodeSink sink;
+  PyObject *newStr;
+
+  sink.len = 0;
+  sink.cap = 0;
+  sink.maxchar = 0;
+  sink.kind = 0;
+  sink.data = NULL;
+
+  if (decode_string_run(ds, tokenStart, &sink, DS_MODE_COUNT) < 0)
+  {
+    return NULL;
+  }
+
+  newStr = PyUnicode_New(sink.len, sink.maxchar);
+  if (newStr == NULL)
+  {
+    return NULL;
+  }
+
+  // The token was fully validated by the first pass, so the second
+  // pass cannot fail.
+  sink.len = 0;
+  sink.maxchar = 0;
+  sink.kind = PyUnicode_KIND(newStr);
+  sink.data = PyUnicode_DATA(newStr);
+
+  if (decode_string_run(ds, tokenStart, &sink, DS_MODE_WRITE) < 0)
+  {
+    Py_DECREF(newStr);
+    return NULL;
+  }
+
+  return newStr;
+}
+
+#if defined(__GNUC__)
+// Keep this out of line: inlining it into decode_any() measurably
+// slows down the (far hotter) numeric decoding paths.
+__attribute__((noinline))
+#endif
+static FASTCALL_ATTR PyObject *FASTCALL_MSVC decode_string ( struct DecoderState *ds)
+{
+  char *tokenStart;
+  uint8_t *scan;
+  StringDecodeSink sink;
+  int rc;
+
+  ds->lastType = JT_INVALID;
+  ds->start ++;
+  tokenStart = ds->start;
+
+  // Fast path: the token consists solely of plain ASCII characters
+  // without any escape sequences, so the decoded string is a plain
+  // copy of it.
+  scan = (uint8_t *) tokenStart;
+  while (g_decoderLookup[*scan] == 1)
+  {
+    scan++;
+  }
+  if (*scan == '\"')
+  {
+    Py_ssize_t len = (char *) scan - tokenStart;
+    ds->lastType = JT_UTF8;
+    ds->start = (char *) (scan + 1);
+    // The token is known to consist of plain ASCII characters only.
+    return PyUnicode_DecodeASCII(tokenStart, len, NULL);
+  }
+
+  // The token contains escape sequences or multi-byte UTF-8 characters
+  // (or is malformed): decode it through the temporary buffer.
+  for (;;)
+  {
+    sink.len = 0;
+    sink.cap = ds->escEnd - ds->escStart;
+    sink.maxchar = 0;
+    sink.kind = 0;
+    sink.data = ds->escStart;
+
+    rc = decode_string_run(ds, tokenStart, &sink, DS_MODE_BUFFER);
+
+    if (rc == 0)
+    {
+      break;
+    }
+
+    if (rc < 0)
+    {
+      return NULL;
+    }
+
+    // The token did not fit into the temporary buffer.
+    {
+      size_t curCap = (size_t) (ds->escEnd - ds->escStart);
+      // The decoded length can never exceed the number of input bytes
+      // remaining after the opening quote.
+      size_t bound = (size_t) (ds->end - tokenStart);
+      size_t maxCap = JSON_MAX_HEAP_BUFFER_SIZE / sizeof(uint32_t);
+      size_t newCap = (bound < maxCap) ? bound : maxCap;
+
+      if (newCap > curCap)
+      {
+        // Grow the buffer (bounded by JSON_MAX_HEAP_BUFFER_SIZE) and retry.
+        uint32_t *newBuffer;
+        if (newCap > (SIZE_MAX / sizeof(uint32_t)))
+        {
+          return SetError(ds, -1, "Could not reserve memory block");
+        }
+        newBuffer = (uint32_t *) PyObject_Malloc(newCap * sizeof(uint32_t));
+        if (!newBuffer)
+        {
+          return SetError(ds, -1, "Could not reserve memory block");
+        }
+        if (ds->escHeap)
+        {
+          PyObject_Free(ds->escStart);
+        }
+        ds->escStart = newBuffer;
+        ds->escEnd = ds->escStart + newCap;
+        ds->escHeap = true;
+        continue;
+      }
+
+      // The buffer is already at its maximum size: decode the token
+      // without any temporary buffer instead. Release the buffer first
+      // so that it does not contribute to the peak temporary memory
+      // usage while the (potentially large) output string is built; it
+      // is reallocated on demand for subsequent string tokens.
+      if (ds->escHeap)
+      {
+        PyObject_Free(ds->escStart);
+        ds->escStart = ds->escStack;
+        ds->escEnd = ds->escStack + (JSON_MAX_STACK_BUFFER_SIZE / sizeof(uint32_t));
+        ds->escHeap = false;
+      }
+      return decode_string_large(ds, tokenStart);
+    }
+  }
+
+  return PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, (Py_UCS4 *) ds->escStart, sink.len);
+}
+
+/*
+Check that Py_UCS4 is the same as uint32_t, else the
+PyUnicode_FromKindAndData() call above and the 4-byte writes into
+PyUnicode data will fail.
+Based on Linux's check in vbox_vmmdev_types.h.
+This should be replaced with
+  _Static_assert(sizeof(Py_UCS4) == sizeof(uint32_t));
+when C11 is made mandatory (CPython 3.11+, PyPy ?).
+*/
+typedef char assert_py_ucs4_is_jsuint32[1 - 2*!(sizeof(Py_UCS4) == sizeof(uint32_t))];
+
 static void Object_objectAddKey(PyObject *obj, PyObject *name, PyObject *value)
 {
   int result = PyDict_SetItem(obj, name, value);
@@ -801,20 +1050,6 @@ static void Object_arrayAddItem(PyObject *obj, PyObject *value)
   PyList_Append(obj, value);
   Py_DECREF(value);
   return;
-}
-
-/*
-Check that Py_UCS4 is the same as uint32_t, else Object_newString will fail.
-Based on Linux's check in vbox_vmmdev_types.h.
-This should be replaced with
-  _Static_assert(sizeof(Py_UCS4) == sizeof(uint32_t));
-when C11 is made mandatory (CPython 3.11+, PyPy ?).
-*/
-typedef char assert_py_ucs4_is_jsuint32[1 - 2*!(sizeof(Py_UCS4) == sizeof(uint32_t))];
-
-static PyObject *Object_newString(uint32_t *start, uint32_t *end)
-{
-  return PyUnicode_FromKindAndData (PyUnicode_4BYTE_KIND, (Py_UCS4 *) start, (end - start));
 }
 
 static PyObject *Object_newIntegerFromString(char *value, size_t length)
@@ -861,14 +1096,28 @@ PyObject* ujson_loads(PyObject* self, PyObject *args, PyObject *kwargs)
     PyErr_Clear();
     if (PyUnicode_Check(arg))
     {
-      sarg = PyUnicode_AsEncodedString(arg, NULL, "surrogatepass");
-      if (sarg == NULL)
+      if (PyUnicode_IS_ASCII(arg))
       {
-        // Exception raisable above us by codec only through out of memory error
-        return NULL;
+        /*
+        The UTF-8 encoding of an ASCII string is identical to its code
+        point data, so it can be decoded in place without any copy. The
+        data of a compact ASCII string is always NUL-terminated, which
+        the decoder relies upon to detect the end of the input.
+        */
+        raw = (char *) PyUnicode_DATA(arg);
+        sarg_length = (size_t) PyUnicode_GET_LENGTH(arg);
       }
-      sarg_length = PyBytes_Size(sarg);
-      raw = PyBytes_AsString(sarg);
+      else
+      {
+        sarg = PyUnicode_AsEncodedString(arg, NULL, "surrogatepass");
+        if (sarg == NULL)
+        {
+          // Exception raisable above us by codec only through out of memory error
+          return NULL;
+        }
+        sarg_length = PyBytes_Size(sarg);
+        raw = PyBytes_AsString(sarg);
+      }
     }
     else
     {
@@ -879,13 +1128,13 @@ PyObject* ujson_loads(PyObject* self, PyObject *args, PyObject *kwargs)
 
   dconv_s2d_init(&s2d, DCONV_S2D_ALLOW_TRAILING_JUNK, 0.0, 0.0, "Infinity", "NaN");
 
-  // FIXME: Base the size of escBuffer of that of cbBuffer so that the unicode escaping doesn't run into the wall each time
   struct DecoderState ds;
   uint32_t escBuffer[(JSON_MAX_STACK_BUFFER_SIZE / sizeof(uint32_t))];
   ds.start = (char *) raw;
   ds.end = ds.start + sarg_length;
   ds.escStart = escBuffer;
   ds.escEnd = ds.escStart + (JSON_MAX_STACK_BUFFER_SIZE / sizeof(uint32_t));
+  ds.escStack = escBuffer;
   ds.escHeap = false;
   ds.errorStr = NULL;
   ds.errorOffset = NULL;
@@ -917,7 +1166,7 @@ PyObject* ujson_loads(PyObject* self, PyObject *args, PyObject *kwargs)
 
   if (!is_bytes_like)
   {
-    Py_DECREF(sarg);
+    Py_XDECREF(sarg);
   }
   else
   {
