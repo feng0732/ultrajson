@@ -390,6 +390,49 @@ def test_decode_dict():
     assert {"one": 1, "two": 2, "three": 3} == obj
 
 
+def test_decode_repeated_keys_share_identity():
+    """Equal keys within one decode resolve to the same PyObject.
+
+    Interning the decoded keys inside a single loads() call keeps resident
+    memory proportional to the number of distinct keys rather than the number
+    of key occurrences, while content and insertion order stay identical to a
+    plain decode. The interning table is released when the call returns, so
+    distinct keys do not accumulate across documents.
+    """
+    keys = ("id", "name", "email")
+    objects = ",".join(
+        '{"id": %d, "name": "n%d", "email": "e%d"}' % (i, i, i)
+        for i in range(100)
+    )
+    result = ujson.loads("[" + objects + "]")
+
+    assert len(result) == 100
+    first_key_ids = [id(k) for k in result[0].keys()]
+
+    for obj in result:
+        # insertion order is preserved
+        assert tuple(obj.keys()) == keys
+        # every equal key is the exact same object
+        assert [id(k) for k in obj.keys()] == first_key_ids
+
+    # nested objects at every level share the same key objects
+    nested = ujson.loads(
+        '{"outer": {"inner": {"deep": 1}}, '
+        '"sibling": {"inner": {"deep": 2}}}'
+    )
+    assert next(iter(nested["outer"]["inner"])) is next(
+        iter(nested["sibling"]["inner"])
+    )
+
+
+def test_decode_interned_keys_remain_mutable_strings():
+    """Interning must not change the key's value, type or hash semantics."""
+    result = ujson.loads('{"key": 1, "n\\u0061me": 2}')
+    assert result == {"key": 1, "name": 2}
+    assert all(type(k) is str for k in result)
+    assert list(result) == ["key", "name"]
+
+
 def test_encode_unicode_4_bytes_utf8_fail():
     test_input = b"\xfd\xbf\xbf\xbf\xbf\xbf"
     with pytest.raises(OverflowError):

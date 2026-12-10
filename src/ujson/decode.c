@@ -63,6 +63,11 @@ struct DecoderState
   char *errorStr;
   char *errorOffset;
   void *s2d;
+  /* Per-call interning table: maps every distinct object key decoded during
+     this loads() call to the single shared PyObject handed to all dicts.
+     Lazily allocated on the first object key and released when the call
+     returns, so distinct keys never accumulate across documents/batches. */
+  PyObject *keyCache;
 };
 
 static PyObject *FASTCALL_MSVC decode_any( struct DecoderState *ds) FASTCALL_ATTR;
@@ -71,6 +76,70 @@ static PyObject *Object_newString(uint32_t *start, uint32_t *end);
 static void Object_objectAddKey(PyObject *obj, PyObject *name, PyObject *value);
 static void Object_arrayAddItem(PyObject *obj, PyObject *value);
 static PyObject *Object_newIntegerFromString(char *value, size_t length);
+
+/*
+Return a shared PyObject for the freshly decoded object key `key`.
+
+Equal keys encountered within a single loads() call resolve to the exact same
+PyObject, which keeps the resident memory of documents containing many
+structurally-identical objects proportional to the number of distinct keys
+rather than the number of key occurrences. The cache is owned by the
+DecoderState and discarded at the end of the call, so keys never accumulate
+across documents.
+
+The caller's reference to `key` is always consumed. On a cache hit the
+duplicate is released and the previously stored object is returned with one
+new reference; on a miss the same object is returned after being cached.
+Non-string keys (e.g. a nested object used as a key) cannot be hashed, so they
+are returned untouched for Object_objectAddKey to reject with the regular
+JSONDecodeError. Returns NULL only on an internal allocation failure.
+*/
+static PyObject *Object_internKey(struct DecoderState *ds, PyObject *key)
+{
+  PyObject *cached;
+
+  if (ds->keyCache == NULL)
+  {
+    ds->keyCache = PyDict_New();
+    if (ds->keyCache == NULL)
+    {
+      Py_DECREF(key);
+      return NULL;
+    }
+  }
+
+  /* Borrowed reference: NULL means absent, or an exception on failure. */
+  cached = PyDict_GetItemWithError(ds->keyCache, key);
+  if (cached != NULL)
+  {
+    Py_INCREF(cached);
+    Py_DECREF(key);
+    return cached;
+  }
+  if (PyErr_Occurred())
+  {
+    if (PyErr_ExceptionMatches(PyExc_TypeError))
+    {
+      /* Unhashable key: leave the regular dict insertion to report the error. */
+      PyErr_Clear();
+      return key;
+    }
+    Py_DECREF(key);
+    return NULL;
+  }
+
+  if (PyDict_SetItem(ds->keyCache, key, key) < 0)
+  {
+    if (PyErr_ExceptionMatches(PyExc_TypeError))
+    {
+      PyErr_Clear();
+      return key;
+    }
+    Py_DECREF(key);
+    return NULL;
+  }
+  return key;
+}
 
 static PyObject *SetError( struct DecoderState *ds, int offset, const char *message)
 {
@@ -696,6 +765,14 @@ static FASTCALL_ATTR PyObject *FASTCALL_MSVC decode_object( struct DecoderState 
       return SetError(ds, -1, "Key name of object must be 'string' when decoding 'object'");
     }
 
+    /* Reuse a single shared PyObject for equal keys within this decode call. */
+    itemName = Object_internKey(ds, itemName);
+    if (itemName == NULL)
+    {
+      Py_DECREF(newObj);
+      return NULL;
+    }
+
     SkipWhitespace(ds);
 
     if (*(ds->start++) != ':')
@@ -891,12 +968,18 @@ PyObject* ujson_loads(PyObject* self, PyObject *args, PyObject *kwargs)
   ds.errorOffset = NULL;
   ds.objDepth = 0;
   ds.s2d = s2d;
+  ds.keyCache = NULL;
 
   ret = decode_any (&ds);
 
   if (ds.escHeap)
   {
     PyObject_Free(ds.escStart);
+  }
+
+  if (ds.keyCache != NULL)
+  {
+    Py_DECREF(ds.keyCache);
   }
 
   if (!(ds.errorStr))
